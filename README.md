@@ -402,3 +402,7 @@ should call `cancel_reservation`.
   Deployment's image with `oc get deployment reservation-tool -n team1
   -o jsonpath='{.spec.template.spec.containers[*].image}'` and `oc set
   image` it back if needed.
+
+## License
+
+Licensed under the Apache License 2.0. See LICENSE.
