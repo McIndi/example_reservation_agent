@@ -110,7 +110,10 @@ class ReservationStore(ABC):
     def available_slots(self, d: date) -> list[str]:
         if not is_business_day(d):
             return []
-        taken = self._booked_times(d.strftime(DATE_FMT))
+        # Reads take the lock too: the SQLite connection and the dict are
+        # shared by every worker thread.
+        with self._lock:
+            taken = self._booked_times(d.strftime(DATE_FMT))
         return [t for t in SLOT_STARTS if t not in taken]
 
     def check_availability(self, date_str: str) -> list[str]:
@@ -151,7 +154,8 @@ class ReservationStore(ABC):
         return _to_dict(reservation)
 
     def get_reservation(self, reservation_id: str) -> dict:
-        return _to_dict(self._require(reservation_id))
+        with self._lock:
+            return _to_dict(self._require(reservation_id))
 
     def cancel_reservation(self, reservation_id: str) -> dict:
         with self._lock:

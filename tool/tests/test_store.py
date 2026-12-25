@@ -166,3 +166,84 @@ def test_open_store_uses_env(tmp_path, monkeypatch):
     s = open_store()
     assert isinstance(s, SqliteStore)
     s.close()
+
+
+class _OverlapProbe:
+    """Mixin: records any two storage calls that run at the same time."""
+
+    def _probe(self, fn, *args):
+        import time
+
+        with self._guard:
+            self.active += 1
+            if self.active > 1:
+                self.overlaps += 1
+        time.sleep(0.0005)
+        try:
+            return fn(*args)
+        finally:
+            with self._guard:
+                self.active -= 1
+
+    def _load(self, *a):
+        return self._probe(super()._load, *a)
+
+    def _insert(self, *a):
+        return self._probe(super()._insert, *a)
+
+    def _save(self, *a):
+        return self._probe(super()._save, *a)
+
+    def _booked_times(self, *a):
+        return self._probe(super()._booked_times, *a)
+
+
+class _ProbedMemory(_OverlapProbe, MemoryStore):
+    def __init__(self):
+        import threading
+
+        super().__init__()
+        self._guard, self.active, self.overlaps = threading.Lock(), 0, 0
+
+
+class _ProbedSqlite(_OverlapProbe, SqliteStore):
+    def __init__(self, path):
+        import threading
+
+        super().__init__(path)
+        self._guard, self.active, self.overlaps = threading.Lock(), 0, 0
+
+
+@pytest.fixture(params=["memory", "sqlite"])
+def probed(request, tmp_path):
+    if request.param == "memory":
+        yield _ProbedMemory()
+    else:
+        s = _ProbedSqlite(str(tmp_path / "t.db"))
+        yield s
+        s.close()
+
+
+def test_threads_never_overlap_on_storage(probed):
+    """Reads and writes from many threads must take turns on the backend."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    ids = [probed.book_reservation(f"c{i}", MONDAY, SLOT_STARTS[i])["id"] for i in range(4)]
+
+    def work(n):
+        if n % 4 == 0:
+            probed.check_availability(MONDAY)
+        elif n % 4 == 1:
+            probed.suggest_times(count=3, earliest_date=MONDAY)
+        elif n % 4 == 2:
+            probed.get_reservation(ids[n % 4])
+        else:
+            i = n % 16
+            try:
+                probed.book_reservation("x", "2030-01-08", SLOT_STARTS[i])
+            except ReservationError:
+                pass
+
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(work, range(160)))
+    assert probed.overlaps == 0
