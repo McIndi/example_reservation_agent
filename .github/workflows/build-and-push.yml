@@ -13,11 +13,28 @@ permissions:
   packages: write
 
 jobs:
+  # Unit tests for the reservation rules and the SQLite store.
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+
+      - name: Run the tool tests
+        working-directory: tool
+        run: |
+          pip install -r requirements.txt pytest
+          python -m pytest -q
+
   # The per-image smoke tests inside `build` prove each half imports and
   # constructs. This proves the two halves talk to each other over MCP, which
   # is where every bug that reached the cluster has actually lived. It gates
   # the push, so a broken call path never reaches GHCR.
   integration:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

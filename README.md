@@ -37,7 +37,7 @@ example_reservation_agent/
     Dockerfile
     requirements.txt
     src/
-      store.py             # in-memory availability/reservation logic
+      store.py             # reservation rules, memory and SQLite stores
       server.py             # MCP tool server (FastMCP)
   manifests/
     reservation-tool.yaml                # SA + Deployment + Service + AgentRuntime
@@ -80,15 +80,13 @@ that decides.
 
 ## Limitations (read before you demo this)
 
-- **State is in memory only.** The tool pod restarting, rescheduling, or
-  scaling to more than one replica loses or splits the reservation book.
-  Fine for a demo; not something to point real customers at.
+- **One replica only.** Bookings live in a SQLite file on a PVC mounted
+  at `/data` (`RESERVATION_DB=/data/reservations.db`). A restart keeps
+  them. SQLite has one writer, so keep `replicas: 1`. With
+  `RESERVATION_DB` unset the tool keeps bookings in memory and loses
+  them on restart.
 - **No timezone handling.** Dates and times are naive, business-hours
   checks use the tool pod's local clock (UTC in most clusters).
-- **No double-booking protection across a race.** Two simultaneous
-  bookings for the same slot are not locked against each other; the
-  second one just fails the availability check if it loses the race, so
-  this is fine for one interactive demo user.
 
 ## Prerequisites
 
