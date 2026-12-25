@@ -23,6 +23,21 @@ metadata:
   labels:
     rossoctl.io/managed-by: rossoctl-ui
 ---
+# The booking file lives here. ReadWriteOnce fits one writer. Set
+# storageClassName if your cluster has no default class.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: reservation-tool-data
+  namespace: NAMESPACE
+  labels:
+    app.kubernetes.io/name: reservation-tool
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -39,11 +54,11 @@ spec:
   selector:
     matchLabels:
       app.kubernetes.io/name: reservation-tool
+  # One writer owns the SQLite file. Recreate stops the old pod before the
+  # new one starts, so two pods never write the file at once. Keep
+  # replicas at 1: SQLite on a PVC does not support more.
   strategy:
-    rollingUpdate:
-      maxSurge: 25%
-      maxUnavailable: 25%
-    type: RollingUpdate
+    type: Recreate
   template:
     metadata:
       labels:
@@ -54,6 +69,7 @@ spec:
       terminationGracePeriodSeconds: 30
       securityContext:
         runAsNonRoot: true
+        fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -69,6 +85,8 @@ spec:
               value: http://otel-collector.rossoctl-system.svc.cluster.local:8335
             - name: KEYCLOAK_URL
               value: http://keycloak.keycloak.svc.cluster.local:8080
+            - name: RESERVATION_DB
+              value: /data/reservations.db
             - name: UV_CACHE_DIR
               value: /app/.cache/uv
           ports:
@@ -88,11 +106,16 @@ spec:
               drop: ["ALL"]
             runAsUser: 1000
           volumeMounts:
+            - mountPath: /data
+              name: data
             - mountPath: /app/.cache
               name: cache
             - mountPath: /tmp
               name: tmp
       volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: reservation-tool-data
         - name: cache
           emptyDir: {}
         - name: tmp
