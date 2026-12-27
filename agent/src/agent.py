@@ -498,7 +498,16 @@ class ReservationAgent:
 
         for round_no in range(MAX_TOOL_ROUNDS + 1):
             final = round_no == MAX_TOOL_ROUNDS
-            response = await self._chat(history, on_progress, final, changes)
+            try:
+                response = await self._chat(history, on_progress, final, changes)
+            except Exception as exc:
+                if not changes:
+                    raise
+                # A change already went through, so the customer must hear
+                # about it. Raising would send the "nothing changed" sentence.
+                logger.warning("model call failed after a change: %s", _describe(exc))
+                del history[checkpoint:]
+                return _failure_reply(changes)
             message = response.choices[0].message
 
             if final:
@@ -512,7 +521,7 @@ class ReservationAgent:
             history.append(message.model_dump(exclude_none=True))
 
             if not message.tool_calls:
-                return message.content or ""
+                return _with_changes(message.content or "", changes, ids)
 
             # Check every call before sending any, so one bad call cannot
             # leave the others half applied.

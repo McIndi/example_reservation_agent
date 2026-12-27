@@ -319,6 +319,31 @@ def test_cancel_and_reschedule_are_described(make_agent, monkeypatch):
     assert "Moved reservation r-9 to 2030-02-04 at 09:30." in _run(agent)
 
 
+def test_early_text_answer_still_names_the_booking(make_agent, monkeypatch):
+    build, _ = make_agent
+    _script_tool(monkeypatch, lambda name, args: BOOKED)
+    agent, _ = build([
+        _reply(tool_calls=[_call("book_reservation", BOOK_ARGS)]),
+        _reply(content="All sorted."),
+    ])
+    reply = _run(agent)
+    assert reply.startswith("All sorted.")
+    assert "r-17" in reply and "2030-01-07 at 10:00" in reply
+
+
+def test_model_failure_after_a_booking_reports_it(make_agent, monkeypatch):
+    build, _ = make_agent
+    _script_tool(monkeypatch, lambda name, args: BOOKED)
+    agent, _ = build([
+        _reply(tool_calls=[_call("book_reservation", BOOK_ARGS)]),
+        RuntimeError("model down"),
+    ])
+    reply = _run(agent)
+    assert "r-17" in reply
+    assert "Nothing has been booked" not in reply
+    assert len(agent._histories["ctx"]) == 1
+
+
 # --- spans carry shape, not customer text ----------------------------------
 
 def _provider():
