@@ -66,6 +66,24 @@ def _validate_time(value: str) -> str:
     return value
 
 
+def _now() -> datetime:
+    """Server local time. A function so tests can pin it."""
+    return datetime.now()
+
+
+def _is_past(d: date, time_str: str) -> bool:
+    """True when the slot starts at or before the current moment."""
+    start = datetime.strptime(f"{d.strftime(DATE_FMT)} {time_str}", f"{DATE_FMT} %H:%M")
+    return start <= _now()
+
+
+def _refuse_past(d: date, date_str: str, time_str: str) -> None:
+    if d < _now().date():
+        raise ReservationError(f"{date_str} is in the past")
+    if _is_past(d, time_str):
+        raise ReservationError(f"{date_str} {time_str} has already started")
+
+
 def is_business_day(d: date) -> bool:
     return d.weekday() < 5  # Monday=0 ... Friday=4
 
@@ -114,7 +132,9 @@ class ReservationStore(ABC):
         # shared by every worker thread.
         with self._lock:
             taken = self._booked_times(d.strftime(DATE_FMT))
-        return [t for t in SLOT_STARTS if t not in taken]
+        # Past slots are never offered: a past date has none, today keeps
+        # only the slots that have not started yet.
+        return [t for t in SLOT_STARTS if t not in taken and not _is_past(d, t)]
 
     def check_availability(self, date_str: str) -> list[str]:
         return self.available_slots(_parse_date(date_str))
@@ -141,6 +161,7 @@ class ReservationStore(ABC):
         t = _validate_time(time_str)
         if not is_business_day(d):
             raise ReservationError(f"{date_str} is a weekend; reservations run Monday-Friday")
+        _refuse_past(d, date_str, t)
         with self._lock:
             if t not in self.available_slots(d):
                 raise ReservationError(f"{date_str} {t} is already booked")
@@ -177,6 +198,11 @@ class ReservationStore(ABC):
             t = _validate_time(new_time)
             if not is_business_day(d):
                 raise ReservationError(f"{new_date} is a weekend; reservations run Monday-Friday")
+            _refuse_past(d, new_date, t)
+            if (new_date, t) == (reservation.date, reservation.time):
+                # Same slot: nothing to move, and the slot is not "taken"
+                # by the reservation that already holds it.
+                return _to_dict(reservation)
             if t not in self.available_slots(d):
                 raise ReservationError(f"{new_date} {t} is already booked")
             reservation.date = new_date

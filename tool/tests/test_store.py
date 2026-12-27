@@ -247,3 +247,69 @@ def test_threads_never_overlap_on_storage(probed):
     with ThreadPoolExecutor(8) as pool:
         list(pool.map(work, range(160)))
     assert probed.overlaps == 0
+
+
+# --- past dates and times -------------------------------------------------
+
+@pytest.fixture
+def clock(monkeypatch):
+    """Pin the store's clock to Monday 2030-01-07 at 12:10."""
+    import src.store as store_module
+    from datetime import datetime
+
+    monkeypatch.setattr(store_module, "_now", lambda: datetime(2030, 1, 7, 12, 10))
+
+
+def test_today_skips_slots_that_have_started(store, clock):
+    slots = store.check_availability(MONDAY)
+    assert slots[0] == "12:30"
+    assert "12:00" not in slots and "09:00" not in slots
+    assert slots[-1] == "16:30"
+
+
+def test_past_date_has_no_slots(store, clock):
+    assert store.check_availability("2030-01-04") == []  # the Friday before
+
+
+def test_suggest_times_starts_at_next_open_slot(store, clock):
+    out = store.suggest_times(count=2, earliest_date=MONDAY)
+    assert out == [{"date": MONDAY, "time": "12:30"}, {"date": MONDAY, "time": "13:00"}]
+
+
+def test_suggest_times_moves_past_a_past_start_date(store, clock):
+    out = store.suggest_times(count=1, earliest_date="2030-01-02")
+    assert out == [{"date": MONDAY, "time": "12:30"}]
+
+
+def test_book_past_date_refused(store, clock):
+    with pytest.raises(ReservationError, match="in the past"):
+        store.book_reservation("Ann", "2030-01-04", "10:00")
+
+
+def test_book_started_slot_today_refused(store, clock):
+    with pytest.raises(ReservationError, match="already started"):
+        store.book_reservation("Ann", MONDAY, "12:00")
+    assert store.book_reservation("Ann", MONDAY, "12:30")["time"] == "12:30"
+
+
+def test_reschedule_into_the_past_refused(store, clock):
+    r = store.book_reservation("Ann", "2030-01-08", "10:00")
+    with pytest.raises(ReservationError, match="in the past"):
+        store.reschedule_reservation(r["id"], "2030-01-04", "10:00")
+    with pytest.raises(ReservationError, match="already started"):
+        store.reschedule_reservation(r["id"], MONDAY, "09:00")
+    assert store.get_reservation(r["id"])["date"] == "2030-01-08"
+
+
+def test_reschedule_to_same_slot_is_allowed(store):
+    r = store.book_reservation("Ann", MONDAY, "10:00")
+    same = store.reschedule_reservation(r["id"], MONDAY, "10:00")
+    assert (same["date"], same["time"], same["status"]) == (MONDAY, "10:00", "booked")
+    assert "10:00" not in store.check_availability(MONDAY)
+
+
+def test_same_slot_reschedule_does_not_free_the_slot_for_others(store):
+    r = store.book_reservation("Ann", MONDAY, "10:00")
+    store.reschedule_reservation(r["id"], MONDAY, "10:00")
+    with pytest.raises(ReservationError, match="already booked"):
+        store.book_reservation("Bob", MONDAY, "10:00")
