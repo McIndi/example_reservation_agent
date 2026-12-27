@@ -4,49 +4,163 @@
 
 A worked example of a custom Rossoctl agent and its MCP tool, in the same
 shape as the platform's own weather-service / weather-tool example. The
-agent negotiates a reservation time with a customer over chat; the tool
-is the source of truth for availability and bookings.
+agent negotiates a reservation time with a customer over chat. The tool is
+the source of truth for availability and bookings.
 
 ## What it does
 
 - **Agent** (`agent/`): an A2A agent that talks with the customer, offers
   three concrete date/time options when asked to book, and keeps going
   back and forth until the customer agrees on one. It never invents
-  availability or reservation ids itself - every check, booking,
-  cancellation, and reschedule goes through the tool.
-- **Tool** (`tool/`): an MCP server that is the only thing that actually
-  knows what's booked. Business hours are Monday-Friday, 09:00-17:00,
-  fixed 30-minute slots, the same for every customer. It exposes:
-  `get_business_hours`, `check_availability`, `suggest_reservation_times`,
-  `book_reservation`, `get_reservation`, `cancel_reservation`, and
-  `reschedule_reservation`.
+  availability or reservation ids. Every check, booking, cancellation and
+  reschedule goes through the tool.
+- **Tool** (`tool/`): an MCP server that knows what is booked. Business
+  hours are Monday-Friday, 09:00-17:00, in fixed 30-minute slots, the same
+  for every customer. It exposes `get_business_hours`,
+  `check_availability`, `suggest_reservation_times`, `book_reservation`,
+  `get_reservation`, `cancel_reservation` and `reschedule_reservation`.
 
-## Folder layout
+## Tour of the code
 
 ```
-example_reservation_agent/
-  agent/
-    Dockerfile
-    requirements.txt
-    src/
-      agent.py            # conversation loop: LLM + tool-calling
-      agent_executor.py   # A2A protocol wiring
-      main.py             # entry point, agent card, uvicorn
-      mcp_client.py        # calls the tool over MCP
-  tool/
-    Dockerfile
-    requirements.txt
-    src/
-      store.py             # reservation rules, memory and SQLite stores
-      server.py             # MCP tool server (FastMCP)
-  manifests/
-    reservation-tool.yaml                # SA + Deployment + Service + AgentRuntime
-    reservation-agent.yaml               # same four objects for the agent
-    reservation-tool-mcp-gateway.yaml    # HTTPRoute + MCPServerRegistration
-    reservation-tool-token-refresher.yaml  # CronJob that keeps the gateway credential fresh
+agent/
+  Dockerfile
+  requirements.txt, constraints.txt
+  src/
+    main.py             entry point: agent card, Starlette app, uvicorn
+    agent_executor.py   A2A wiring; one status update per step
+    agent.py            the conversation loop: prompt, TOOLS, rounds
+    mcp_client.py       one MCP call per tool use
+    tracing.py          OpenTelemetry spans (shapes only, no customer text)
+    smoketest.py        import-and-construct check, run in CI
+    integrationtest.py  drives a running tool over MCP
+  tests/test_agent.py   fake model, no network
+tool/
+  Dockerfile
+  requirements.txt, constraints.txt
+  src/
+    store.py            the rules, plus MemoryStore and SqliteStore
+    server.py           MCP server (MCPServer), one function per tool
+    smoketest.py        import-and-construct check, run in CI
+  tests/                store rules on both backends, restart test
+local/run.sh            run both images with docker or podman, no cluster
+manifests/              OpenShift objects (see the appendix)
+tools/, sbom/           licence check, SBOM and notices tooling
 ```
 
-## How a tool call is secured
+Where to start reading:
+
+- `tool/src/store.py` holds every rule: the slot grid, weekends, past
+  dates, double booking, reschedule. `MemoryStore` and `SqliteStore` share
+  one base class, so a rule is written once and tested on both.
+- `agent/src/agent.py` is the loop. Each customer turn runs up to four
+  model rounds. The model asks for a tool, `validate_tool_call` checks the
+  name and fields, `mcp_client.py` calls the tool, and the result goes
+  back to the model. The last round gets no tools. If a booking, cancel or
+  reschedule went through and the turn then fails, the reply says what
+  changed.
+- `agent/src/main.py` and `agent_executor.py` are the A2A shell. Change
+  them only when the `a2a-sdk` API moves.
+
+## Where bookings live
+
+The tool reads `RESERVATION_DB`, the path of a SQLite file. Set, the
+bookings survive a restart. Unset, the tool keeps them in memory and loses
+them on restart, which suits a quick try-out.
+
+On a cluster that file sits on a PersistentVolumeClaim mounted at `/data`
+(`RESERVATION_DB=/data/reservations.db`, see `manifests/reservation-tool.yaml`).
+SQLite has one writer, so:
+
+- Keep `replicas: 1` on the tool Deployment. More replicas on one
+  ReadWriteOnce volume do not work, and separate volumes would give each
+  pod its own book.
+- The Deployment uses `strategy: Recreate`, so the old pod stops before the
+  new one starts and two pods never write the file together.
+- Do not swap the PVC for an `emptyDir`. A pod restart would erase the book.
+
+Dates and times are naive. Business-hours checks use the tool's local
+clock (UTC in most containers).
+
+## Run it locally, no cluster
+
+You need docker or podman, and an OpenAI-compatible endpoint: OpenAI, a
+local Ollama (`http://host.docker.internal:11434/v1`), or any other server
+with that API. The URL, model and key come from your environment. The
+script never writes them to a file.
+
+```bash
+export LLM_API_BASE=https://api.openai.com/v1
+export LLM_MODEL=gpt-4o-mini
+export LLM_API_KEY=...          # any value if the server ignores it
+
+local/run.sh up       # build both images, start tool and agent
+local/run.sh test     # run the integration test from the agent image
+local/run.sh restart-tool   # stop and start the tool; bookings stay
+local/run.sh down     # remove containers, network and the booking volume
+```
+
+Set `ENGINE=podman` or `ENGINE=docker` to pick one. Without it the script
+uses docker if found, else podman. On Windows run it from Git Bash or WSL.
+
+`up` publishes two ports, both on `127.0.0.1` only:
+
+- `http://127.0.0.1:8080/.well-known/agent-card.json` is the agent card.
+  Change the port with `AGENT_PORT`.
+- `http://127.0.0.1:8000/mcp` is the tool. Change it with `TOOL_PORT`.
+
+Both containers run as user 1000 with a read-only root filesystem and no
+capabilities, close to the cluster settings. The tool's SQLite file is in
+the named volume `reservation-data`, so `down` deletes the bookings.
+
+To talk to the agent, send it an A2A JSON-RPC message:
+
+```bash
+curl -s http://127.0.0.1:8080/ -H 'content-type: application/json' -d '{
+  "jsonrpc":"2.0","id":1,"method":"message/send",
+  "params":{"message":{"kind":"message","role":"user","messageId":"m1",
+  "parts":[{"kind":"text","text":"I would like to book a reservation this week"}]}}}'
+```
+
+If your LLM runs on the host and the agent cannot reach it, point
+`LLM_API_BASE` at an address the container can see, for example
+`http://host.docker.internal:11434/v1` on Docker Desktop or
+`http://host.containers.internal:11434/v1` on podman.
+
+## Tests
+
+```bash
+cd tool  && pip install -r requirements.txt -c constraints.txt pytest && python -m pytest -q
+cd agent && pip install -r requirements.txt -c constraints.txt pytest && python -m pytest -q
+```
+
+Tool tests cover the store rules on both backends, and start the real
+server twice on one SQLite file to prove a booking survives a restart.
+Agent tests use a scripted fake model and no network. CI runs both on
+every push and pull request, then runs `agent/src/integrationtest.py`
+against the built images: book, read back, reschedule, weekend refusal,
+double-book refusal, cancel.
+
+## Licence, SBOM and notices
+
+The code is Apache-2.0 (`LICENSE`). Both images install exact versions from
+`agent/constraints.txt` and `tool/constraints.txt`. CI checks every package
+against a licence allow list, builds a CycloneDX SBOM per image, and checks
+`THIRD_PARTY_NOTICES.md` against what is installed. A published release
+attaches the SBOMs, `LICENSE` and the notices. See `sbom/README.md` to
+change a dependency.
+
+Image publishing is held. `THIRD_PARTY_NOTICES.md` carries an `OPEN` line
+for the native libraries and base image contents that are not yet
+inventoried, and `tools/check_notices_open.py` stops any push to GHCR while
+that line stands. Pull requests still build and test.
+
+## Appendix: OpenShift and Rossoctl
+
+Everything above runs without a cluster. The rest of this file is the
+cluster runbook for the demo OpenShift install.
+
+### How a tool call is secured
 
 Every hop below is what runs on the demo cluster, checked against the
 live pods and sidecar logs on 2026-09-03.
@@ -78,17 +192,7 @@ the call, and the tool accepts any valid Keycloak token for `rossoctl`.
 Authorization at the tool is coarse. The intent check is the control
 that decides.
 
-## Limitations (read before you demo this)
-
-- **One replica only.** Bookings live in a SQLite file on a PVC mounted
-  at `/data` (`RESERVATION_DB=/data/reservations.db`). A restart keeps
-  them. SQLite has one writer, so keep `replicas: 1`. With
-  `RESERVATION_DB` unset the tool keeps bookings in memory and loses
-  them on restart.
-- **No timezone handling.** Dates and times are naive, business-hours
-  checks use the tool pod's local clock (UTC in most clusters).
-
-## Prerequisites
+### Prerequisites
 
 - An OpenShift cluster with Rossoctl **v0.7.0** installed. See the
   upstream `docs/ocp/openshift-install.md` in the
@@ -101,7 +205,7 @@ that decides.
   `LLM_API_BASE`, `LLM_MODEL`, and `LLM_API_KEY` (any non-empty value
   for Ollama, which needs no real key).
 
-## 1. Build and push the images
+### 1. Build and push the images
 
 This repo's `.github/workflows/build-and-push.yml` builds both images on
 every push to `main` and publishes them to GHCR:
@@ -134,14 +238,14 @@ see the **Import** dialog's "Build From Source" option in the UI. That
 path needs the builds layer installed on the cluster first; the GHCR
 route above works without it.
 
-## 2. Deploy the tool
+### 2. Deploy the tool
 
 Two paths work. The manifest path is the one that was run on the demo
 cluster: that install has no Tekton or Shipwright, and the UI's Import
 dialog rewrote the image tag on the weather-tool example, so the tool
 went in with `oc apply`. The UI path is the platform's documented one.
 
-### Manifest path (tested)
+#### Manifest path (tested)
 
 `manifests/reservation-tool.yaml` carries the ServiceAccount, Deployment,
 Service, and the `AgentRuntime` CR that tells the Rossoctl operator to
@@ -153,7 +257,7 @@ sed 's/NAMESPACE/team1/' manifests/reservation-tool.yaml | oc apply -f -
 oc rollout status deployment/reservation-tool -n team1 --timeout=300s
 ```
 
-### UI path
+#### UI path
 
 **Tools -> Import -> Deploy From Image**, image
 `ghcr.io/mcindi/reservation-tool:latest`, namespace `team1`. Turn on
@@ -162,7 +266,7 @@ with `injectTools=true` for a tool to get its sidecar at all (see the
 IBAC deploy guide's Step 7). If the Deployment comes up with a different
 image tag than you typed, `oc set image` it back.
 
-### Check the ports
+#### Check the ports
 
 Either way, the operator's webhook moves the tool's listener from `8000`
 to `8001` and puts AuthBridge's reverse proxy on `8000`. The Service
@@ -180,7 +284,7 @@ import put the tool on `9090` instead, the moved listener lands on
 `9091`, where the sidecar's health server already is, and the tool
 crash-loops. Redeploy with port `8000`.
 
-### Register with MCP Gateway
+#### Register with MCP Gateway
 
 ```bash
 sed 's/NAMESPACE/team1/' manifests/reservation-tool-mcp-gateway.yaml | oc apply -f -
@@ -221,7 +325,7 @@ oc get mcpserverregistration reservation-tool-servers -n team1 \
 
 must report `READY=True` and `7` tools.
 
-### Keep the credential fresh
+#### Keep the credential fresh
 
 That token lives 3,600 seconds. Install the refresher, which mints a new
 one every 30 minutes and may patch only that one Secret, and run it once
@@ -237,12 +341,15 @@ oc logs "job/${JOB}" -n team1
 
 The log must end with `Credential refreshed; expires_in=3600`.
 
-## 3. Deploy the agent
+### 3. Deploy the agent
 
 `manifests/reservation-agent.yaml` carries the ServiceAccount,
 Deployment, Service, and `AgentRuntime` CR, with the environment below
 already set for the in-cluster Ollama. Agents get the AuthBridge sidecar
 whether or not `injectTools` is set; that flag only affects tools.
+
+Like the tool, the agent pod runs as non-root: `runAsNonRoot`, user 1000,
+no added capabilities, a `RuntimeDefault` seccomp profile.
 
 ```bash
 sed 's/NAMESPACE/team1/' manifests/reservation-agent.yaml | oc apply -f -
@@ -280,7 +387,7 @@ gateway republishes `check_availability` as
 gateway asks for a tool it does not serve. Leave it unset when `MCP_URL`
 points straight at the tool Service, where the names are unprefixed.
 
-### Pin the images
+#### Pin the images
 
 `imagePullPolicy: Always` with `:latest` means any restart can pick up
 whatever CI published last. The demo cluster pins both Deployments to a
@@ -295,7 +402,7 @@ Digests are on each package's page under
 [github.com/orgs/McIndi/packages](https://github.com/orgs/McIndi/packages),
 or in the `build-and-push` run's log.
 
-### Confirm the routing
+#### Confirm the routing
 
 Before the first chat, check that the agent's outbound traffic is wired
 through its sidecar:
@@ -311,7 +418,7 @@ Step 3. The pod also has a `proxy-init` init container from the operator
 that sets up the sidecar's transparent proxy on `8082`, so traffic that
 ignores those variables still passes through the sidecar.
 
-## 4. Try it
+### 4. Try it
 
 Open a chat with the agent in the Rossoctl UI and try something like:
 
@@ -330,7 +437,7 @@ should call `check_availability` and then `reschedule_reservation`, and
 
 should call `cancel_reservation`.
 
-## Troubleshooting
+### Troubleshooting
 
 - **Agent errors on startup mentioning `a2a`** (e.g.
   `ModuleNotFoundError: No module named 'a2a.server.apps'`). Already hit
@@ -400,17 +507,3 @@ should call `cancel_reservation`.
   Deployment's image with `oc get deployment reservation-tool -n team1
   -o jsonpath='{.spec.template.spec.containers[*].image}'` and `oc set
   image` it back if needed.
-
-## License
-
-Licensed under the Apache License 2.0. See LICENSE.
-
-## Third-party licences and SBOM
-
-The images install exact package versions from `agent/constraints.txt` and
-`tool/constraints.txt`. CI checks every direct and transitive package against an
-allow list of permissive licences (`tools/check_licenses.py`), builds a
-CycloneDX SBOM per image, and checks `THIRD_PARTY_NOTICES.md` against what is
-installed. Publishing a release attaches the SBOMs, `LICENSE` and the notices.
-See `sbom/README.md` for how to change a dependency, and the notices file for
-the known gap in what is inventoried.

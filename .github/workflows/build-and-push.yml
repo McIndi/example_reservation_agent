@@ -13,7 +13,7 @@ permissions:
   packages: write
 
 jobs:
-  # Unit tests for the reservation rules and the SQLite store.
+  # Unit tests for the reservation rules and the SQLite store, and the agent.
   test:
     runs-on: ubuntu-latest
     steps:
@@ -27,6 +27,12 @@ jobs:
         working-directory: tool
         run: |
           pip install -r requirements.txt pytest
+          python -m pytest -q
+
+      - name: Run the agent tests
+        working-directory: agent
+        run: |
+          pip install -r requirements.txt -c constraints.txt pytest
           python -m pytest -q
 
   # Licence check and SBOM. Installs each image's packages the way its
