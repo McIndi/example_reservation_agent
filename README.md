@@ -54,9 +54,9 @@ Where to start reading:
   dates, double booking, reschedule. `MemoryStore` and `SqliteStore` share
   one base class, so a rule is written once and tested on both.
 - `agent/src/agent.py` is the loop. Each customer turn runs up to four
-  model rounds. The model asks for a tool, `validate_tool_call` checks the
-  name and fields, `mcp_client.py` calls the tool, and the result goes
-  back to the model. The last round gets no tools. If a booking, cancel or
+  tool rounds, then a fifth model round with no tools. The model asks for a
+  tool, `validate_tool_call` checks the name and fields, `mcp_client.py`
+  calls the tool, and the result goes back to the model. If a booking, cancel or
   reschedule went through and the turn then fails, the reply says what
   changed.
 - `agent/src/main.py` and `agent_executor.py` are the A2A shell. Change
@@ -100,7 +100,9 @@ local/run.sh restart-tool   # stop and start the tool; bookings stay
 local/run.sh down     # remove containers, network and the booking volume
 ```
 
-Set `ENGINE=podman` or `ENGINE=docker` to pick one. Without it the script
+Set `ENGINE=podman` or `ENGINE=docker` to pick one. The script sets
+`MSYS_NO_PATHCONV=1` itself, so Git Bash does not rewrite `/data` into a
+Windows path; it runs from Git Bash and WSL. Without it the script
 uses docker if found, else podman. On Windows run it from Git Bash or WSL.
 
 `up` publishes two ports, both on `127.0.0.1` only:
@@ -130,7 +132,10 @@ If your LLM runs on the host and the agent cannot reach it, point
 ## Tests
 
 ```bash
-cd tool  && pip install -r requirements.txt -c constraints.txt pytest && python -m pytest -q
+cd tool && pip install -r requirements.txt -c constraints.txt pytest && python -m pytest -q
+```
+
+```bash
 cd agent && pip install -r requirements.txt -c constraints.txt pytest && python -m pytest -q
 ```
 
@@ -146,14 +151,15 @@ double-book refusal, cancel.
 The code is Apache-2.0 (`LICENSE`). Both images install exact versions from
 `agent/constraints.txt` and `tool/constraints.txt`. CI checks every package
 against a licence allow list, builds a CycloneDX SBOM per image, and checks
-`THIRD_PARTY_NOTICES.md` against what is installed. A published release
-attaches the SBOMs, `LICENSE` and the notices. See `sbom/README.md` to
-change a dependency.
+`THIRD_PARTY_NOTICES.md` against what is installed. Once releases are
+unblocked, a published release attaches the SBOMs, `LICENSE` and the
+notices. See `sbom/README.md` to change a dependency.
 
 Image publishing is held. `THIRD_PARTY_NOTICES.md` carries an `OPEN` line
 for the native libraries and base image contents that are not yet
-inventoried, and `tools/check_notices_open.py` stops any push to GHCR while
-that line stands. Pull requests still build and test.
+inventoried (item 89, Level 2 work). `tools/check_notices_open.py` stops any
+push to GHCR and any release attachment of the SBOMs while that line stands.
+Pull requests still build and test.
 
 ## Appendix: OpenShift and Rossoctl
 
@@ -208,13 +214,18 @@ that decides.
 ### 1. Build and push the images
 
 This repo's `.github/workflows/build-and-push.yml` builds both images on
-every push to `main` and publishes them to GHCR:
+every push to `main` and is meant to publish them to GHCR. **Publishing is
+held** while the `OPEN` line in `THIRD_PARTY_NOTICES.md` stands (item 89,
+Level 2 work), so until it is cleared these images are not pushed and you
+must build and push your own (see below). Once it is cleared the workflow
+publishes:
 
 - `ghcr.io/mcindi/reservation-agent:latest`
 - `ghcr.io/mcindi/reservation-tool:latest`
 
 (also tagged by short commit SHA, and by `vX.Y.Z` for any pushed `v*`
-tag). No local `docker build` needed - once a run completes on the
+tag). Once publishing is unblocked, no local `docker build` is needed: when
+a run completes on the
 [Actions tab](https://github.com/McIndi/example_reservation_agent/actions),
 the images are ready to deploy from.
 

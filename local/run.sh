@@ -12,6 +12,9 @@
 # to a file.
 set -euo pipefail
 
+# Git Bash rewrites /data into C:/Program Files/Git/data for native programs.
+export MSYS_NO_PATHCONV=1
+
 ENGINE="${ENGINE:-$(command -v docker >/dev/null 2>&1 && echo docker || echo podman)}"
 ROOT="$(cd "$(dirname "$0")/.." && { pwd -W 2>/dev/null || pwd; })"
 NET=reservation-net
