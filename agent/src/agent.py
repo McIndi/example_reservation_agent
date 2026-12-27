@@ -71,7 +71,7 @@ Rules:
 - Only call book_reservation after the customer has clearly agreed to
   one specific date and time.
 - For a cancellation or reschedule, get the reservation id from the
-  customer (ask for it, or their name, if they do not give one), then
+  customer (ask for it if they do not give one), then
   call cancel_reservation or reschedule_reservation.
 - After a successful tool call, confirm what happened in plain
   language: the date, time, and reservation id.
@@ -86,6 +86,14 @@ short line, then the bullets, then ask which one works.
 """
 
 TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_business_hours",
+            "description": "Return the business days, opening hours and reservation length.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -180,6 +188,7 @@ MAX_HISTORY_MESSAGES = 24
 # Shown to the customer while a tool call is in flight. On a slow model this is
 # the only thing they see for tens of seconds, so name the actual step.
 TOOL_PROGRESS = {
+    "get_business_hours": "Checking business hours...",
     "suggest_reservation_times": "Looking for open times...",
     "check_availability": "Checking that date...",
     "book_reservation": "Booking that slot...",
@@ -204,6 +213,36 @@ TOOL_FAILURE_REPLY = (
 )
 
 logger = logging.getLogger(__name__)
+
+# The model's tool calls are untrusted input. Only these names go to MCP, and
+# each one must carry the fields TOOLS documents as required.
+_REQUIRED_FIELDS = {
+    t["function"]["name"]: t["function"]["parameters"].get("required", []) for t in TOOLS
+}
+
+
+class InvalidToolCall(ValueError):
+    """The model asked for a tool call this agent will not send."""
+
+
+def validate_tool_call(name: str, raw_arguments: str | None) -> dict:
+    """Check one model tool call before it goes to MCP.
+
+    Returns the parsed arguments. Raises InvalidToolCall for a name outside
+    TOOLS, arguments that are not a JSON object, or a missing required field.
+    """
+    if name not in _REQUIRED_FIELDS:
+        raise InvalidToolCall(f"unknown tool '{name}'")
+    try:
+        arguments = json.loads(raw_arguments or "{}")
+    except json.JSONDecodeError as exc:
+        raise InvalidToolCall(f"arguments for {name} are not valid JSON") from exc
+    if not isinstance(arguments, dict):
+        raise InvalidToolCall(f"arguments for {name} are not a JSON object")
+    missing = [f for f in _REQUIRED_FIELDS[name] if arguments.get(f) is None]
+    if missing:
+        raise InvalidToolCall(f"{name} is missing required field(s): {', '.join(missing)}")
+    return arguments
 
 
 def _describe(exc: BaseException, limit: int = 6) -> str:
@@ -326,7 +365,21 @@ class ReservationAgent:
         self._trim(history)
         checkpoint = len(history)
         history.append({"role": "user", "content": user_text})
+        try:
+            return await self._run(history, checkpoint, on_progress, authorization)
+        except Exception:
+            # Never leave half a turn behind: an assistant message that asked
+            # for tools with no results after it makes every later call fail.
+            del history[checkpoint:]
+            raise
 
+    async def _run(
+        self,
+        history: list[dict],
+        checkpoint: int,
+        on_progress: ProgressCallback | None,
+        authorization: str | None,
+    ) -> str:
         for _ in range(MAX_TOOL_ROUNDS):
             if on_progress:
                 await on_progress("Thinking...")
@@ -380,13 +433,24 @@ class ReservationAgent:
             if not message.tool_calls:
                 return message.content or ""
 
+            # Check every call before sending any, so one bad call cannot
+            # leave the others half applied.
+            try:
+                parsed = [
+                    validate_tool_call(tc.function.name, tc.function.arguments)
+                    for tc in message.tool_calls
+                ]
+            except InvalidToolCall as exc:
+                logger.warning("model sent an invalid tool call: %s", exc)
+                del history[checkpoint:]
+                return TOOL_FAILURE_REPLY
+
             tool_failure: Exception | None = None
-            for tool_call in message.tool_calls:
+            for tool_call, arguments in zip(message.tool_calls, parsed):
                 if on_progress:
                     await on_progress(
                         TOOL_PROGRESS.get(tool_call.function.name, "Working on that...")
                     )
-                arguments = json.loads(tool_call.function.arguments or "{}")
                 with self._tracer.start_as_current_span(
                     f"execute_tool {tool_call.function.name}",
                     kind=SpanKind.INTERNAL,
