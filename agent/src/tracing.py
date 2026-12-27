@@ -22,6 +22,7 @@ from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExport
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.trace import Status, StatusCode
 
 # Matches the Deployment name, which is what the other Rossoctl demo
 # agents use as their Phoenix/trace service name too.
@@ -48,3 +49,14 @@ def init_tracing() -> None:
 
 def get_tracer():
     return trace.get_tracer(AGENT_NAME)
+
+
+def fail_span(span, exc: BaseException) -> None:
+    """Mark a span failed with the exception type only.
+
+    An exception message can carry customer text (a name in a tool error, a
+    fragment of a bad argument), and record_exception would copy it onto the
+    span. The type says what went wrong; the log line has the detail.
+    """
+    span.set_status(Status(StatusCode.ERROR, type(exc).__name__))
+    span.set_attribute("exception.type", type(exc).__name__)

@@ -24,7 +24,7 @@ from a2a.types import TaskState
 from opentelemetry.trace import SpanKind, Status, StatusCode
 
 from . import tracing
-from .agent import TOOL_FAILURE_REPLY, ReservationAgent
+from .agent import TOOL_FAILURE_REPLY, ReservationAgent, shape
 
 
 def _authorization(context: RequestContext) -> str | None:
@@ -80,7 +80,8 @@ class ReservationAgentExecutor(AgentExecutor):
             span.set_attribute("gen_ai.agent.name", tracing.AGENT_NAME)
             span.set_attribute("gen_ai.conversation.id", task.context_id)
             span.set_attribute("openinference.span.kind", "AGENT")
-            span.set_attribute("input.value", query or "")
+            # Shape only: the customer's words stay out of the trace.
+            span.set_attribute("input.value", shape(query or ""))
             try:
                 reply = await self._agent.invoke(
                     query or "",
@@ -88,14 +89,13 @@ class ReservationAgentExecutor(AgentExecutor):
                     on_progress=on_progress,
                     authorization=_authorization(context),
                 )
-                span.set_attribute("output.value", reply)
+                span.set_attribute("output.value", shape(reply))
                 span.set_status(Status(StatusCode.OK))
             except Exception as exc:
                 # Complete the task with the standard failure sentence rather
                 # than letting it fail with no reply for the customer.
                 logger.warning("turn failed: %s: %s", type(exc).__name__, exc)
-                span.set_status(Status(StatusCode.ERROR, str(exc)))
-                span.record_exception(exc)
+                tracing.fail_span(span, exc)
                 reply = TOOL_FAILURE_REPLY
 
         # The reply goes out once. Sending it as an artifact and again as the
