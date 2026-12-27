@@ -1,0 +1,38 @@
+name: Release SBOM
+
+# Attach the SBOMs, LICENSE and THIRD_PARTY_NOTICES.md to a GitHub release
+# when it is published. The images themselves come from build-and-push.
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  sbom:
+    runs-on: ubuntu-latest
+    # Needs write to attach the files to the release.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.release.tag_name }}
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.14"
+
+      - name: Build the SBOMs and check licences and notices
+        run: bash tools/build_sbom.sh
+
+      - name: Block a release while the notices have open items
+        run: python tools/check_notices_open.py
+
+      - name: Attach to the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: bash tools/upload_release_assets.sh "$TAG"
