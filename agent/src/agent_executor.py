@@ -14,6 +14,8 @@ to the gap between events rather than to the whole turn.
 """
 from __future__ import annotations
 
+import logging
+
 from a2a.helpers import get_message_text, new_task_from_user_message, new_text_message, new_text_part
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.events import EventQueue
@@ -22,7 +24,7 @@ from a2a.types import TaskState
 from opentelemetry.trace import SpanKind, Status, StatusCode
 
 from . import tracing
-from .agent import ReservationAgent
+from .agent import TOOL_FAILURE_REPLY, ReservationAgent
 
 
 def _authorization(context: RequestContext) -> str | None:
@@ -37,6 +39,9 @@ def _authorization(context: RequestContext) -> str | None:
     state = getattr(call_context, "state", None) or {}
     headers = state.get("headers") or {}
     return headers.get("authorization") or headers.get("Authorization")
+
+
+logger = logging.getLogger(__name__)
 
 
 class ReservationAgentExecutor(AgentExecutor):
@@ -86,9 +91,12 @@ class ReservationAgentExecutor(AgentExecutor):
                 span.set_attribute("output.value", reply)
                 span.set_status(Status(StatusCode.OK))
             except Exception as exc:
+                # Complete the task with the standard failure sentence rather
+                # than letting it fail with no reply for the customer.
+                logger.warning("turn failed: %s: %s", type(exc).__name__, exc)
                 span.set_status(Status(StatusCode.ERROR, str(exc)))
                 span.record_exception(exc)
-                raise
+                reply = TOOL_FAILURE_REPLY
 
         # The reply goes out once. Sending it as an artifact and again as the
         # terminal status message made Rossoctl's chat render both, so the
