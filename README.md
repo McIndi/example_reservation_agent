@@ -404,3 +404,13 @@ should call `cancel_reservation`.
 ## License
 
 Licensed under the Apache License 2.0. See LICENSE.
+
+## Third-party licences and SBOM
+
+The images install exact package versions from `agent/constraints.txt` and
+`tool/constraints.txt`. CI checks every direct and transitive package against an
+allow list of permissive licences (`tools/check_licenses.py`), builds a
+CycloneDX SBOM per image, and checks `THIRD_PARTY_NOTICES.md` against what is
+installed. Publishing a release attaches the SBOMs, `LICENSE` and the notices.
+See `sbom/README.md` for how to change a dependency, and the notices file for
+the known gap in what is inventoried.
