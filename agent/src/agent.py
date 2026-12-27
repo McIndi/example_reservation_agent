@@ -178,7 +178,19 @@ TOOLS = [
     },
 ]
 
+# Rounds in which the model may call tools. One more round follows, with no
+# tools offered, so it has to answer in words.
 MAX_TOOL_ROUNDS = 4
+
+# Tools that change a reservation. A turn that got one of these through has
+# changed state, and the customer must be told what changed.
+STATE_CHANGING_TOOLS = {"book_reservation", "cancel_reservation", "reschedule_reservation"}
+
+# Sent only with the last round, which has no tools. Not stored in history.
+FINAL_ROUND_NOTICE = (
+    "The tool limit for this turn is reached. Do not call tools. Reply to the "
+    "customer now with what was done and what is still open."
+)
 
 # Every round re-sends the whole history, so an unbounded history makes each
 # turn slower than the last. That bites hardest on CPU-only inference, where
@@ -210,6 +222,11 @@ TOOL_FAILURE_REPLY = (
     "I couldn't reach the scheduling system just now, so I don't have a real "
     "answer for you. Nothing has been booked or changed. Please try again in a "
     "moment."
+)
+
+CAP_REPLY = (
+    "I'm having trouble finishing that through the scheduling tool right "
+    "now. Could you try again in a moment?"
 )
 
 logger = logging.getLogger(__name__)
@@ -283,6 +300,47 @@ def _summarize(result: Any) -> str:
     if isinstance(result, dict):
         return f"object with keys {sorted(result)}"
     return type(result).__name__
+
+
+def shape(value: Any) -> str:
+    """Describe a value for a span without copying it.
+
+    Customer text and tool payloads carry names and booking details, so spans
+    get the shape only: key names, list lengths, text length.
+    """
+    if isinstance(value, str):
+        return f"text of {len(value)} characters"
+    return _summarize(value)
+
+
+def _describe_change(tool: str, result: Any) -> str:
+    """One plain sentence for a reservation change the tool confirmed."""
+    data = result if isinstance(result, dict) else {}
+    where = f"{data.get('date', '?')} at {data.get('time', '?')}"
+    rid = data.get("id", "unknown id")
+    if tool == "book_reservation":
+        return f"Booked reservation {rid} for {where}."
+    if tool == "reschedule_reservation":
+        return f"Moved reservation {rid} to {where}."
+    return f"Cancelled reservation {rid}."
+
+
+def _failure_reply(changes: list[str]) -> str:
+    """The failure sentence, corrected when earlier steps of the turn landed."""
+    if not changes:
+        return TOOL_FAILURE_REPLY
+    return (
+        "I couldn't finish that. Before the problem, this went through: "
+        + " ".join(changes)
+        + " Nothing else was changed. Please check the rest and try again."
+    )
+
+
+def _with_changes(reply: str, changes: list[str], ids: list[str]) -> str:
+    """Make sure a reply names every change, adding what it left out."""
+    if not changes or all(i in reply for i in ids):
+        return reply
+    return (reply.rstrip() + "\n\n" + " ".join(changes)).strip()
 
 
 class ReservationAgent:
@@ -373,6 +431,59 @@ class ReservationAgent:
             del history[checkpoint:]
             raise
 
+    async def _chat(
+        self,
+        history: list[dict],
+        on_progress: ProgressCallback | None,
+        final: bool,
+        changes: list[str],
+    ):
+        """One model round. The final round is sent with no tools at all."""
+        if on_progress:
+            await on_progress("Thinking...")
+        messages = history
+        kwargs: dict[str, Any] = {"tools": TOOLS}
+        if final:
+            notice = FINAL_ROUND_NOTICE
+            if changes:
+                notice += " Changes already made this turn: " + " ".join(changes)
+            messages = history + [{"role": "system", "content": notice}]
+            kwargs = {}
+        with self._tracer.start_as_current_span(
+            f"chat {self._model}", kind=SpanKind.CLIENT
+        ) as chat_span:
+            chat_span.set_attribute("gen_ai.operation.name", "chat")
+            chat_span.set_attribute("gen_ai.request.model", self._model)
+            chat_span.set_attribute("gen_ai.provider.name", "openai")
+            chat_span.set_attribute("llm.model_name", self._model)
+            chat_span.set_attribute("llm.system", "openai")
+            try:
+                response = await self._with_heartbeat(
+                    self._client.chat.completions.create(
+                        model=self._model,
+                        messages=messages,
+                        temperature=LLM_TEMPERATURE,
+                        seed=LLM_SEED,
+                        **kwargs,
+                    ),
+                    on_progress,
+                    "Still thinking",
+                )
+                usage = response.usage
+                if usage is not None:
+                    chat_span.set_attribute("gen_ai.usage.input_tokens", usage.prompt_tokens)
+                    chat_span.set_attribute("gen_ai.usage.output_tokens", usage.completion_tokens)
+                    chat_span.set_attribute("llm.token_count.prompt", usage.prompt_tokens)
+                    chat_span.set_attribute("llm.token_count.completion", usage.completion_tokens)
+                finish_reason = response.choices[0].finish_reason
+                if finish_reason:
+                    chat_span.set_attribute("gen_ai.response.finish_reasons", [finish_reason])
+                chat_span.set_status(Status(StatusCode.OK))
+            except Exception as exc:
+                tracing.fail_span(chat_span, exc)
+                raise
+        return response
+
     async def _run(
         self,
         history: list[dict],
@@ -380,54 +491,24 @@ class ReservationAgent:
         on_progress: ProgressCallback | None,
         authorization: str | None,
     ) -> str:
-        for _ in range(MAX_TOOL_ROUNDS):
-            if on_progress:
-                await on_progress("Thinking...")
-            with self._tracer.start_as_current_span(
-                f"chat {self._model}", kind=SpanKind.CLIENT
-            ) as chat_span:
-                chat_span.set_attribute("gen_ai.operation.name", "chat")
-                chat_span.set_attribute("gen_ai.request.model", self._model)
-                chat_span.set_attribute("gen_ai.provider.name", "openai")
-                chat_span.set_attribute("llm.model_name", self._model)
-                chat_span.set_attribute("llm.system", "openai")
-                try:
-                    response = await self._with_heartbeat(
-                        self._client.chat.completions.create(
-                            model=self._model,
-                            messages=history,
-                            tools=TOOLS,
-                            temperature=LLM_TEMPERATURE,
-                            seed=LLM_SEED,
-                        ),
-                        on_progress,
-                        "Still thinking",
-                    )
-                    usage = response.usage
-                    if usage is not None:
-                        chat_span.set_attribute(
-                            "gen_ai.usage.input_tokens", usage.prompt_tokens
-                        )
-                        chat_span.set_attribute(
-                            "gen_ai.usage.output_tokens", usage.completion_tokens
-                        )
-                        chat_span.set_attribute(
-                            "llm.token_count.prompt", usage.prompt_tokens
-                        )
-                        chat_span.set_attribute(
-                            "llm.token_count.completion", usage.completion_tokens
-                        )
-                    finish_reason = response.choices[0].finish_reason
-                    if finish_reason:
-                        chat_span.set_attribute(
-                            "gen_ai.response.finish_reasons", [finish_reason]
-                        )
-                    chat_span.set_status(Status(StatusCode.OK))
-                except Exception as exc:
-                    chat_span.set_status(Status(StatusCode.ERROR, str(exc)))
-                    chat_span.record_exception(exc)
-                    raise
+        # Reservation changes the tool confirmed during this turn, as plain
+        # sentences, and the ids they name.
+        changes: list[str] = []
+        ids: list[str] = []
+
+        for round_no in range(MAX_TOOL_ROUNDS + 1):
+            final = round_no == MAX_TOOL_ROUNDS
+            response = await self._chat(history, on_progress, final, changes)
             message = response.choices[0].message
+
+            if final:
+                # No tools were offered. A model that asks for one anyway gets
+                # nothing run, and its message stays out of history.
+                if message.tool_calls or not (message.content or "").strip():
+                    return _with_changes(CAP_REPLY, changes, ids)
+                history.append(message.model_dump(exclude_none=True))
+                return _with_changes(message.content, changes, ids)
+
             history.append(message.model_dump(exclude_none=True))
 
             if not message.tool_calls:
@@ -443,7 +524,7 @@ class ReservationAgent:
             except InvalidToolCall as exc:
                 logger.warning("model sent an invalid tool call: %s", exc)
                 del history[checkpoint:]
-                return TOOL_FAILURE_REPLY
+                return _failure_reply(changes)
 
             tool_failure: Exception | None = None
             for tool_call, arguments in zip(message.tool_calls, parsed):
@@ -458,7 +539,8 @@ class ReservationAgent:
                     tool_span.set_attribute("gen_ai.operation.name", "execute_tool")
                     tool_span.set_attribute("gen_ai.tool.name", tool_call.function.name)
                     tool_span.set_attribute("openinference.span.kind", "TOOL")
-                    tool_span.set_attribute("input.value", json.dumps(arguments))
+                    # Shape only: the arguments hold the customer's name.
+                    tool_span.set_attribute("input.value", shape(arguments))
                     try:
                         result = await self._with_heartbeat(
                             mcp_client.call_tool(
@@ -476,15 +558,19 @@ class ReservationAgent:
                             _summarize(result),
                         )
                         content = json.dumps(result)
-                        tool_span.set_attribute("output.value", content)
+                        tool_span.set_attribute("output.value", shape(result))
                         tool_span.set_status(Status(StatusCode.OK))
+                        if tool_call.function.name in STATE_CHANGING_TOOLS:
+                            changes.append(_describe_change(tool_call.function.name, result))
+                            if isinstance(result, dict) and result.get("id"):
+                                ids.append(str(result["id"]))
                     except mcp_client.ToolCallFailed as exc:
                         # The tool ran and said no: that slot is taken, no such
                         # reservation, that date is a weekend. The model has a
                         # real answer to relay, so the turn carries on. That is
                         # a real tool response, not a span-level failure.
                         content = json.dumps({"error": str(exc)})
-                        tool_span.set_attribute("output.value", content)
+                        tool_span.set_attribute("output.value", "error reply from the tool")
                         tool_span.set_status(Status(StatusCode.OK))
                     except Exception as exc:
                         # The tool did not answer at all - auth, network, the
@@ -504,8 +590,7 @@ class ReservationAgent:
                         )
                         tool_failure = exc
                         content = json.dumps({"error": str(exc)})
-                        tool_span.set_status(Status(StatusCode.ERROR, str(exc)))
-                        tool_span.record_exception(exc)
+                        tracing.fail_span(tool_span, exc)
                 history.append(
                     {
                         "role": "tool",
@@ -518,11 +603,9 @@ class ReservationAgent:
                 # Roll the turn back rather than leave the failed exchange in
                 # history. A later turn that can see it will build on it, which
                 # is how a dead credential turns into a confidently invented
-                # booking confirmation.
+                # booking confirmation. Changes that already went through stay
+                # true, so the reply names them.
                 del history[checkpoint:]
-                return TOOL_FAILURE_REPLY
+                return _failure_reply(changes)
 
-        return (
-            "I'm having trouble finishing that through the scheduling tool right "
-            "now. Could you try again in a moment?"
-        )
+        raise AssertionError("unreachable: the final round always returns")
