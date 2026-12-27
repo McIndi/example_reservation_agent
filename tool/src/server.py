@@ -16,10 +16,13 @@ import os
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from . import store
-from .store import ReservationError
+from . import store as store_module
+from .store import ReservationError, open_store
 
 PORT = int(os.environ.get("PORT", "8000"))
+
+# RESERVATION_DB names the SQLite file. Unset means memory only.
+store = open_store()
 
 mcp = MCPServer("reservation-tool")
 
@@ -31,7 +34,7 @@ def get_business_hours() -> dict:
         "days": "Monday-Friday",
         "open": "09:00",
         "close": "17:00",
-        "slot_minutes": store.SLOT_MINUTES,
+        "slot_minutes": store_module.SLOT_MINUTES,
     }
 
 
