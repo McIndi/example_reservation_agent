@@ -71,13 +71,17 @@ not match the installed packages.
 
 ## Known gap
 
-This is a Level 1 inventory. It does not list the native libraries compiled
-into wheels per platform (for example the Rust crates in `pydantic_core`,
-`rpds-py`, `jiter` and `watchfiles`, `libuv` in `uvloop` and `llhttp` in
-`httptools`, each of which names its code licence in the package's own
-licence files below), the contents of the `python:3.14-slim` base image
-(Python itself and the Debian packages, with their source offers), or
-download hashes. Those belong to the Level 2 work (item 89).
+This is a Level 1 inventory. It lists the Python packages in each image and
+the licence files those packages ship. It does not inventory the native
+libraries compiled into wheels per platform (for example the Rust crates in
+`pydantic_core`, `rpds-py`, `jiter` and `watchfiles`, `libuv` in `uvloop` and
+`llhttp` in `httptools`). The texts below are the Python packages' own files.
+They do not show that every bundled native library's licence is covered. It
+also does not cover the contents of the `python:3.14-slim` base image (Python
+itself and the Debian packages, with their source offers) or download hashes.
+Those belong to the Level 2 work (item 89).
+
+* OPEN: image contents: native libraries in wheels, the `python:3.14-slim` base image packages and their source offers, and download hashes are not inventoried (Level 2, item 89). Images must not be published until this is closed or Grant and Cliff rule otherwise.
 
 ## Licence terms that need attention
 
