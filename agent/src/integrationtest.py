@@ -11,8 +11,9 @@ MCP_TOOL_PREFIX=reservation_, or from inside a deployed pod:
 
     oc exec -n team1 deploy/reservation-agent -- python -m src.integrationtest
 
-It books and then cancels one real reservation, so do not point it at
-something you would mind that happening to.
+It books, moves and cancels real reservations, so do not point it at
+something you would mind that happening to. Every reservation it makes is
+cancelled before it exits.
 """
 from __future__ import annotations
 
@@ -21,6 +22,7 @@ import os
 import socket
 import sys
 import time
+from datetime import date, timedelta
 from urllib.parse import urlparse
 
 from . import mcp_client
@@ -99,6 +101,10 @@ async def run() -> None:
         f"{first['time']} in {str(freed)[:70]}",
     )
 
+    await check_reschedule(slots)
+    await check_weekend()
+    await check_double_book(slots)
+
     # A refusal has to arrive as ToolCallFailed with the tool's own text, and
     # fast. A tool that signals failure the wrong way stalls until the read
     # timeout instead, which is indistinguishable from an outage.
@@ -113,6 +119,67 @@ async def run() -> None:
         check("the refusal is fast, not a timeout", elapsed < 5, f"{elapsed:.2f}s")
     except Exception as exc:  # noqa: BLE001 - the type is the finding
         check("an unknown id is refused", False, f"got {type(exc).__name__}: {exc}"[:110])
+
+
+async def refused(name: str, arguments: dict) -> str | None:
+    """Return the tool's refusal text, or None if the call went through."""
+    try:
+        await call(name, arguments)
+    except mcp_client.ToolCallFailed as exc:
+        return str(exc)
+    return None
+
+
+async def check_reschedule(slots: list) -> None:
+    first, second = slots[0], slots[1]
+    booking = await call(
+        "book_reservation",
+        {"customer_name": "Reschedule Test", "date": first["date"], "time": first["time"]},
+    )
+    moved = await call(
+        "reschedule_reservation",
+        {"reservation_id": booking["id"], "new_date": second["date"], "new_time": second["time"]},
+    )
+    check(
+        "reschedule moves the booking",
+        moved.get("date") == second["date"] and moved.get("time") == second["time"],
+        repr(moved)[:90],
+    )
+    old_day = await call("check_availability", {"date": first["date"]})
+    new_day = await call("check_availability", {"date": second["date"]})
+    check("the old slot is free again", first["time"] in old_day, str(old_day)[:70])
+    check("the new slot is taken", second["time"] not in new_day, str(new_day)[:70])
+    await call("cancel_reservation", {"reservation_id": booking["id"]})
+
+
+async def check_weekend() -> None:
+    saturday = next_saturday()
+    free = await call("check_availability", {"date": saturday})
+    check("a weekend has no free slots", free == [], f"{saturday}: {str(free)[:70]}")
+    reason = await refused(
+        "book_reservation",
+        {"customer_name": "Weekend Test", "date": saturday, "time": "10:00"},
+    )
+    check("a weekend booking is refused", reason is not None, str(reason)[:90])
+
+
+async def check_double_book(slots: list) -> None:
+    slot = slots[0]
+    booking = await call(
+        "book_reservation",
+        {"customer_name": "First Customer", "date": slot["date"], "time": slot["time"]},
+    )
+    reason = await refused(
+        "book_reservation",
+        {"customer_name": "Second Customer", "date": slot["date"], "time": slot["time"]},
+    )
+    check("a second booking of the same slot is refused", reason is not None, str(reason)[:90])
+    await call("cancel_reservation", {"reservation_id": booking["id"]})
+
+
+def next_saturday() -> str:
+    today = date.today()
+    return (today + timedelta(days=(5 - today.weekday()) % 7 or 7)).isoformat()
 
 
 def main() -> None:

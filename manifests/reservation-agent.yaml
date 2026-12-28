@@ -55,6 +55,12 @@ spec:
       serviceAccount: reservation-agent
       serviceAccountName: reservation-agent
       terminationGracePeriodSeconds: 30
+      # Same non-root context as the tool Deployment.
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: agent
           image: ghcr.io/mcindi/reservation-agent:latest
@@ -93,6 +99,11 @@ spec:
             requests:
               cpu: 100m
               memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            runAsUser: 1000
           volumeMounts:
             - mountPath: /app/.cache
               name: cache
